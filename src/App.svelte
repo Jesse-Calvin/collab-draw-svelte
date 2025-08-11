@@ -264,7 +264,7 @@
     <button on:click={clearCanvas} disabled={lines.length === 0}>Clear</button>
   </div>
 
-  <!-- Pointer events unify mouse + touch. `|preventDefault` prevents scrolling -->
+  <!-- Pointer events unify mouse + touch. |preventDefault prevents scrolling -->
   <canvas
     bind:this={canvas}
     on:pointerdown|preventDefault={handlePointerDown}
