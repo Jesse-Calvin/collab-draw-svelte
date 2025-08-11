@@ -2,73 +2,48 @@
   import { onMount, onDestroy } from "svelte";
 
   const ASPECT_RATIO = 4 / 3;
-  const WS_URL = import.meta.env.VITE_WS_URL || "wss://web-production-0f84.up.railway.app/ws";
 
   let canvas;
   let ctx;
   let container;
 
-  let lines = [];        // strokes stored in internal pixels (width* dpr)
-  let currentStroke = []; // used for local current stroke (internal px)
+  let lines = [];
+  let undoStack = [];
   let isDrawing = false;
   let currentColor = "#ff5722";
-  let undoStack = [];
 
-  let socket = null;
-  let wsStatus = "disconnected"; // "connected" | "disconnected" | "connecting"
-  let reconnectTimer = null;
+  let socket;
 
-  // keep dpr up-to-date on resize
+  // devicePixelRatio (kept updated on resize)
   let dpr = window.devicePixelRatio || 1;
 
-  // --- Responsive canvas + DPR scaling ---
   function resizeCanvas() {
     if (!canvas || !container) return;
+
     dpr = window.devicePixelRatio || 1;
+    const width = container.clientWidth;
+    const height = width / ASPECT_RATIO;
 
-    const cssWidth = container.clientWidth;
-    const cssHeight = cssWidth / ASPECT_RATIO;
+    // CSS size (what user sees)
+    canvas.style.width = width + "px";
+    canvas.style.height = height + "px";
 
-    // CSS size the user sees
-    canvas.style.width = cssWidth + "px";
-    canvas.style.height = cssHeight + "px";
+    // Actual drawing buffer size (pixels)
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
 
-    // Actual internal pixel buffer
-    canvas.width = Math.round(cssWidth * dpr);
-    canvas.height = Math.round(cssHeight * dpr);
-
-    // Reset transform and scale so ctx drawing uses CSS pixels
+    // Reset transform and scale context so subsequent draw calls use CSS px
     ctx = canvas.getContext("2d");
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.scale(dpr, dpr);
 
-    redrawAll();
+    redraw();
   }
 
-  // --- Convert events to INTERNAL canvas pixels (what server uses) ---
-  // internalX = (clientX - rect.left) * (canvas.width / rect.width)
-  function getInternalCoords(evt) {
-    const rect = canvas.getBoundingClientRect();
-    const clientX = evt.clientX ?? (evt.touches && evt.touches[0] && evt.touches[0].clientX);
-    const clientY = evt.clientY ?? (evt.touches && evt.touches[0] && evt.touches[0].clientY);
-
-    const scaleX = canvas.width / rect.width; // ~ dpr
-    const scaleY = canvas.height / rect.height;
-
-    return {
-      x: (clientX - rect.left) * scaleX,
-      y: (clientY - rect.top) * scaleY
-    };
-  }
-
-  // --- Convert internal coords to CSS coords for drawing on ctx ---
-  function internalToCss(pt) {
-    return { x: pt.x / dpr, y: pt.y / dpr };
-  }
-
-  // --- Drawing functions ---
-  function redrawAll() {
+  function redraw() {
     if (!ctx) return;
+
+    // Clear using CSS coordinates since ctx scaled to CSS pixels
     const cssW = canvas.width / dpr;
     const cssH = canvas.height / dpr;
     ctx.clearRect(0, 0, cssW, cssH);
@@ -77,185 +52,135 @@
     ctx.lineJoin = "round";
     ctx.lineWidth = 4;
 
-    for (const stroke of lines) {
-      ctx.strokeStyle = stroke.color;
+    for (const line of lines) {
+      ctx.strokeStyle = line.color;
       ctx.beginPath();
-      for (let i = 0; i < stroke.points.length; i++) {
-        const pCss = internalToCss(stroke.points[i]);
-        if (i === 0) ctx.moveTo(pCss.x, pCss.y);
-        else ctx.lineTo(pCss.x, pCss.y);
-      }
-      ctx.stroke();
-    }
-
-    // Draw the currentStroke (in-progress)
-    if (currentStroke && currentStroke.length) {
-      ctx.strokeStyle = currentStroke[0].color || currentColor;
-      ctx.beginPath();
-      for (let i = 0; i < currentStroke.length; i++) {
-        const pCss = internalToCss(currentStroke[i]);
-        if (i === 0) ctx.moveTo(pCss.x, pCss.y);
-        else ctx.lineTo(pCss.x, pCss.y);
+      for (let i = 0; i < line.points.length; i++) {
+        const p = line.points[i];
+        if (i === 0) ctx.moveTo(p.x, p.y);
+        else ctx.lineTo(p.x, p.y);
       }
       ctx.stroke();
     }
   }
 
-  // --- WebSocket helpers (match your backend protocol) ---
-  function sendWS(msg) {
-    if (!socket || socket.readyState !== WebSocket.OPEN) return;
-    socket.send(JSON.stringify(msg));
-  }
+  // Return coordinates in CSS pixels (NOT multiplied by dpr).
+  // Because ctx is scaled by dpr, drawing uses the same CSS pixel coordinates.
+  function getCoordsFromEvent(ev) {
+    const rect = canvas.getBoundingClientRect();
 
-  function connectWS() {
-    if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) return;
-    wsStatus = "connecting";
-    try {
-      socket = new WebSocket(WS_URL);
-    } catch (err) {
-      console.error("WS connect error:", err);
-      scheduleReconnect();
-      return;
-    }
+    // pointer events have clientX/clientY; touches fallback included
+    const clientX =
+      ev.clientX ?? (ev.touches && ev.touches[0] && ev.touches[0].clientX);
+    const clientY =
+      ev.clientY ?? (ev.touches && ev.touches[0] && ev.touches[0].clientY);
 
-    socket.onopen = () => {
-      console.log("WS open");
-      wsStatus = "connected";
-      // ask for init/data is already handled by server sending "init" on accept
-    };
-
-    socket.onmessage = (event) => {
-      try {
-        const msg = JSON.parse(event.data);
-        // handle server messages according to your server.py
-        if (msg.type === "init") {
-          lines = msg.strokes || [];
-          redrawAll();
-        } else if (msg.type === "start") {
-          // start stroke from another client
-          currentStroke = [{ x: msg.x, y: msg.y, color: msg.color }];
-        } else if (msg.type === "draw") {
-          // push draws into currentStroke (from others)
-          currentStroke = [...(currentStroke || []), { x: msg.x, y: msg.y, color: msg.color }];
-          redrawAll();
-        } else if (msg.type === "endStroke") {
-          if (msg.stroke) {
-            lines = [...lines, msg.stroke];
-            currentStroke = [];
-            redrawAll();
-          }
-        } else if (msg.type === "clear") {
-          lines = [];
-          currentStroke = [];
-          redrawAll();
-        } else if (msg.type === "undo") {
-          lines = lines.slice(0, -1);
-          redrawAll();
-        }
-      } catch (err) {
-        console.error("WS message parse error:", err);
-      }
-    };
-
-    socket.onclose = (e) => {
-      console.warn("WS closed", e);
-      wsStatus = "disconnected";
-      scheduleReconnect();
-    };
-
-    socket.onerror = (err) => {
-      console.error("WS error", err);
-      socket && socket.close();
+    return {
+      x: clientX - rect.left,
+      y: clientY - rect.top,
     };
   }
 
-  function scheduleReconnect() {
-    if (reconnectTimer) return;
-    reconnectTimer = setTimeout(() => {
-      reconnectTimer = null;
-      connectWS();
-    }, 2000);
-  }
-
-  // --- Pointer event handlers (send start/draw/endStroke to server) ---
-  function onPointerDown(ev) {
-    // capture pointer
+  function handlePointerDown(ev) {
+    // Capture the pointer (keeps receiving moves outside canvas)
     if (ev.pointerId && canvas.setPointerCapture) {
       try { canvas.setPointerCapture(ev.pointerId); } catch (e) {}
     }
 
     isDrawing = true;
-    const pInternal = getInternalCoords(ev);
-    currentStroke = [{ x: pInternal.x, y: pInternal.y, color: currentColor }];
-    redrawAll();
-
-    // notify server of start (positions in internal pixels)
-    sendWS({ type: "start", x: pInternal.x, y: pInternal.y, color: currentColor });
+    const point = getCoordsFromEvent(ev);
+    lines = [...lines, { color: currentColor, points: [point] }];
+    sendLines();
   }
 
-  function onPointerMove(ev) {
+  function handlePointerMove(ev) {
     if (!isDrawing) return;
-    const pInternal = getInternalCoords(ev);
+    const point = getCoordsFromEvent(ev);
 
-    // append immutably to currentStroke
-    currentStroke = [...currentStroke, { x: pInternal.x, y: pInternal.y, color: currentColor }];
-    redrawAll();
+    // Immutable update to trigger reactivity
+    lines = lines.map((line, i) =>
+      i === lines.length - 1 ? { ...line, points: [...line.points, point] } : line
+    );
 
-    // notify server of incremental point
-    sendWS({ type: "draw", x: pInternal.x, y: pInternal.y, color: currentColor });
+    // incremental redraw
+    redraw();
+    sendLines();
   }
 
-  function onPointerUp(ev) {
+  function handlePointerUp(ev) {
     if (ev.pointerId && canvas.releasePointerCapture) {
       try { canvas.releasePointerCapture(ev.pointerId); } catch (e) {}
     }
-    if (!isDrawing) return;
     isDrawing = false;
-
-    // push currentStroke into lines (persist locally)
-    if (currentStroke && currentStroke.length) {
-      lines = [...lines, currentStroke];
-      undoStack = [...undoStack, currentStroke];
-    }
-
-    // send endStroke containing the full stroke array (internal coords)
-    sendWS({ type: "endStroke", stroke: currentStroke });
-
-    currentStroke = [];
-    redrawAll();
+    sendLines();
   }
 
-  // Undo / Clear functions map to server messages
-  function handleUndo() {
-    if (!lines.length) return;
+  function undo() {
+    if (lines.length === 0) return;
+    undoStack = [...undoStack, lines[lines.length - 1]];
     lines = lines.slice(0, -1);
-    sendWS({ type: "undo" });
-    redrawAll();
-  }
-  function handleClear() {
-    lines = [];
-    currentStroke = [];
-    sendWS({ type: "clear" });
-    redrawAll();
+    redraw();
+    sendLines();
   }
 
-  // --- lifecycle ---
+  function clearCanvas() {
+    undoStack = [];
+    lines = [];
+    redraw();
+    sendLines();
+  }
+
+  function sendLines() {
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: "lines_update", lines }));
+    }
+  }
+
   onMount(() => {
-    // ensure dpr & ctx setup
+    // Ensure meta viewport is present in index.html:
+    // <meta name="viewport" content="width=device-width, initial-scale=1" />
+
     ctx = canvas.getContext("2d");
     resizeCanvas();
     window.addEventListener("resize", resizeCanvas);
 
-    // start WS connection
-    connectWS();
+    // WebSocket -> Railway backend you used earlier
+    try {
+      socket = new WebSocket("wss://web-production-0f84.up.railway.app/ws");
+    } catch (err) {
+      console.warn("WebSocket connection failed:", err);
+      socket = null;
+    }
+
+    if (socket) {
+      socket.addEventListener("open", () => {
+        console.log("WebSocket connected");
+        sendLines(); // sync on connect
+      });
+
+      socket.addEventListener("message", (event) => {
+        try {
+          const data = JSON.parse(event.data);
+          if (data.type === "lines_update") {
+            // Replace lines with remote lines (simple sync strategy)
+            lines = data.lines || [];
+            redraw();
+          }
+        } catch (err) {
+          console.error("WS message error:", err);
+        }
+      });
+
+      socket.addEventListener("close", () => {
+        console.log("WebSocket disconnected");
+      });
+    }
   });
 
   onDestroy(() => {
     window.removeEventListener("resize", resizeCanvas);
-    if (reconnectTimer) clearTimeout(reconnectTimer);
     if (socket) socket.close();
   });
-
 </script>
 
 <style>
@@ -264,12 +189,15 @@
     background: #121212;
     font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
     color: #eee;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
 
   #app {
     max-width: 900px;
     margin: 2rem auto;
     user-select: none;
+    -webkit-user-select: none;
     touch-action: none;
     padding: 1rem;
     background: #1e1e1e;
@@ -315,16 +243,6 @@
   }
   button:disabled { opacity: 0.4; cursor: not-allowed; }
 
-  .status {
-    text-align: center;
-    margin-bottom: 12px;
-    color: #ddd;
-    font-size: 0.95rem;
-  }
-  .status.connected { color: #9be15d; }
-  .status.connecting { color: #ffd166; }
-  .status.disconnected { color: #ff6b6b; }
-
   canvas {
     border: 3px solid #ff5722;
     border-radius: 12px;
@@ -340,19 +258,18 @@
 <div id="app" bind:this={container}>
   <h2>Let's Collab Draw App (Svelte)</h2>
 
-  <div class="status {wsStatus}">WebSocket: {wsStatus}</div>
-
   <div id="controls">
     <input type="color" bind:value={currentColor} aria-label="Choose drawing color" title="Pick a drawing color" />
-    <button on:click={handleUndo} disabled={lines.length === 0}>Undo</button>
-    <button on:click={handleClear} disabled={lines.length === 0}>Clear</button>
+    <button on:click={undo} disabled={lines.length === 0}>Undo</button>
+    <button on:click={clearCanvas} disabled={lines.length === 0}>Clear</button>
   </div>
 
+  <!-- Pointer events unify mouse + touch. `|preventDefault` prevents scrolling -->
   <canvas
     bind:this={canvas}
-    on:pointerdown|preventDefault={onPointerDown}
-    on:pointermove|preventDefault={onPointerMove}
-    on:pointerup|preventDefault={onPointerUp}
-    on:pointercancel|preventDefault={onPointerUp}
+    on:pointerdown|preventDefault={handlePointerDown}
+    on:pointermove|preventDefault={handlePointerMove}
+    on:pointerup|preventDefault={handlePointerUp}
+    on:pointercancel|preventDefault={handlePointerUp}
   />
 </div>
